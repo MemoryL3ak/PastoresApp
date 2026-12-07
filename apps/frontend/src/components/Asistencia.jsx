@@ -5,6 +5,10 @@ import { useAuth } from "../context/AuthContext";
 import {
   eventDays, formatDayKey, groupJornadas, localDateKey, localTime, localToIso, sessionForDay, todayKey,
 } from "../lib/jornadas";
+import {
+  QUEUE_CHANGED, enqueueCheckin, loadWithCache, readQueue, slimPastors, syncQueue, writeCache,
+} from "../lib/offlineAttendance";
+import OfflineAttendancePanel from "./OfflineAttendancePanel";
 
 /* ── Barcode scanner hook ──────────────────────────────────────── */
 // Physical barcode scanners type very fast (< 50ms/char) then press Enter.
@@ -52,16 +56,19 @@ function formatCheckin(dateIso) {
 }
 
 /* ── Feedback toast ────────────────────────────────────────────── */
+const RESULT_STYLES = {
+  success: "bg-emerald-50 border-emerald-200 text-emerald-800",
+  queued: "bg-amber-50 border-amber-200 text-amber-800",
+  error: "bg-red-50 border-red-200 text-red-700",
+};
+
 function ScanResult({ result }) {
   if (!result) return null;
-  const isOk = result.type === "success";
   return (
-    <div className={`flex items-center gap-3 px-4 py-3 rounded-xl border text-sm font-medium transition-all ${
-      isOk ? "bg-emerald-50 border-emerald-200 text-emerald-800" : "bg-red-50 border-red-200 text-red-700"
-    }`}>
-      {isOk
-        ? <CheckCircle2 size={18} className="flex-shrink-0 text-emerald-600" />
-        : <AlertCircle size={18} className="flex-shrink-0 text-red-500" />}
+    <div className={`flex items-center gap-3 px-4 py-3 rounded-xl border text-sm font-medium transition-all ${RESULT_STYLES[result.type]}`}>
+      {result.type === "success" && <CheckCircle2 size={18} className="flex-shrink-0 text-emerald-600" />}
+      {result.type === "queued" && <CheckCircle2 size={18} className="flex-shrink-0 text-amber-600" />}
+      {result.type === "error" && <AlertCircle size={18} className="flex-shrink-0 text-red-500" />}
       {result.message}
     </div>
   );
@@ -88,6 +95,15 @@ export default function Asistencia() {
   const [asistencia, setAsistencia] = useState([]);
   const [error, setError] = useState("");
 
+  // Offline: check-ins queued on this device, and whether the server is reachable
+  const [queue, setQueue] = useState([]);
+  const [online, setOnline] = useState(true);
+  const [unreachable, setUnreachable] = useState(false); // connected, but the server didn't answer
+  const [usingCache, setUsingCache] = useState(false);
+  const [syncing, setSyncing] = useState(false);
+  const [syncMessage, setSyncMessage] = useState(null);
+  const offline = !online || unreachable;
+
   // Manual selection mode
   const [isSelecting, setIsSelecting] = useState(false);
   const [selectedPastorIds, setSelectedPastorIds] = useState([]);
@@ -110,12 +126,18 @@ export default function Asistencia() {
   const todayInEvent = event ? eventDays(event).includes(today) : true;
   const sessionIdsKey = (jornada?.sessions ?? []).map((s) => s.id).join(",");
 
+  // Every load falls back to the copy saved on this device when there's no connection
+  const noteSource = useCallback(({ value, fromCache }) => {
+    if (fromCache) { setUsingCache(true); setUnreachable(true); }
+    return value;
+  }, []);
+
   useEffect(() => {
     (async () => {
       try {
         const [eventsData, pastorsData] = await Promise.all([
-          api.listEvents(),
-          api.listAllPastors(),
+          loadWithCache("events", api.listEvents).then(noteSource),
+          loadWithCache("pastors", api.listAllPastors, { slim: slimPastors }).then(noteSource),
         ]);
         setEvents(eventsData);
         setPastores(pastorsData);
@@ -123,29 +145,31 @@ export default function Asistencia() {
         setError(err.message || "No se pudo cargar asistencia");
       }
     })();
-  }, []);
+  }, [noteSource]);
 
   useEffect(() => {
     setViewDay(todayKey());
     if (!selectedEvent) { setSessions([]); setSelectedLabel(""); return; }
     (async () => {
       try {
-        const sessionData = await api.listEventSessions(selectedEvent);
+        const sessionData = await loadWithCache(`sessions.${selectedEvent}`, () => api.listEventSessions(selectedEvent)).then(noteSource);
         setSessions(sessionData);
         setSelectedLabel(pickDefaultJornada(groupJornadas(sessionData)));
       } catch (err) { setError(err.message || "No se pudieron cargar las jornadas"); }
     })();
-  }, [selectedEvent]);
+  }, [selectedEvent, noteSource]);
 
-  const loadAttendance = useCallback(async (ids) => {
-    try { setAsistencia(await api.listAttendanceBySessions(ids)); }
-    catch (err) { setError(err.message || "No se pudo cargar asistencia"); }
-  }, []);
+  const attendanceCacheKey = `attendance.${selectedEvent}.${selectedLabel}`;
+  const loadAttendance = useCallback(async (ids, cacheKey) => {
+    // A jornada never opened online on this device has no copy: show only what's marked here
+    try { setAsistencia(await loadWithCache(cacheKey, () => api.listAttendanceBySessions(ids), { fallback: [] }).then(noteSource)); }
+    catch (err) { setAsistencia([]); setError(err.message || "No se pudo cargar asistencia"); }
+  }, [noteSource]);
 
   useEffect(() => {
     if (!sessionIdsKey) { setAsistencia([]); return; }
-    loadAttendance(sessionIdsKey.split(","));
-  }, [sessionIdsKey, loadAttendance]);
+    loadAttendance(sessionIdsKey.split(","), attendanceCacheKey);
+  }, [sessionIdsKey, loadAttendance]); // eslint-disable-line react-hooks/exhaustive-deps
 
   /** Row of the selected jornada for today; created on first use (days added later, or outside the generated range). */
   const ensureTodaySession = useCallback(async () => {
@@ -154,7 +178,14 @@ export default function Asistencia() {
     if (existing) return existing.id;
     creatingToday.current ??= api
       .createEventSession(selectedEvent, { label: jornada.label, starts_at: localToIso(today, jornada.start), ends_at: localToIso(today, jornada.end) })
-      .then((created) => { setSessions((prev) => [...prev, created]); return created.id; })
+      .then((created) => {
+        setSessions((prev) => {
+          const next = [...prev, created];
+          writeCache(`sessions.${selectedEvent}`, next);
+          return next;
+        });
+        return created.id;
+      })
       .finally(() => { creatingToday.current = null; });
     return creatingToday.current;
   }, [jornada, selectedEvent, today]);
@@ -162,7 +193,106 @@ export default function Asistencia() {
   const reloadAttendance = (extraId) => {
     const ids = new Set((jornada?.sessions ?? []).map((s) => s.id));
     if (extraId) ids.add(extraId);
-    return loadAttendance([...ids]);
+    return loadAttendance([...ids], attendanceCacheKey);
+  };
+
+  /* ── Offline queue and sync ── */
+  useEffect(() => {
+    const refreshQueue = () => setQueue(readQueue());
+    const updateOnline = () => { setOnline(navigator.onLine); if (navigator.onLine) setUnreachable(false); };
+    refreshQueue();
+    updateOnline();
+    window.addEventListener(QUEUE_CHANGED, refreshQueue);
+    window.addEventListener("storage", refreshQueue); // other tabs
+    window.addEventListener("online", updateOnline);
+    window.addEventListener("offline", updateOnline);
+    return () => {
+      window.removeEventListener(QUEUE_CHANGED, refreshQueue);
+      window.removeEventListener("storage", refreshQueue);
+      window.removeEventListener("online", updateOnline);
+      window.removeEventListener("offline", updateOnline);
+    };
+  }, []);
+
+  // Latest selection, for reloading the screen after a background sync
+  const selectionRef = useRef({});
+  selectionRef.current = { selectedEvent, selectedLabel, jornada, attendanceCacheKey };
+
+  const runSync = useCallback(async ({ manual = false } = {}) => {
+    if (!navigator.onLine) {
+      if (manual) setSyncMessage({ type: "error", text: "Sin conexión: se subirán solas cuando vuelva internet." });
+      return;
+    }
+    setSyncing(true);
+    try {
+      const result = await syncQueue({ retryFailed: manual });
+      setUnreachable(result.offline);
+      const sent = result.uploaded + result.duplicates;
+      if (manual || sent || result.failed) {
+        const parts = [];
+        if (result.uploaded) parts.push(`${result.uploaded} asistencia${result.uploaded !== 1 ? "s" : ""} subida${result.uploaded !== 1 ? "s" : ""}`);
+        if (result.duplicates) parts.push(`${result.duplicates} ya estaba${result.duplicates !== 1 ? "n" : ""} registrada${result.duplicates !== 1 ? "s" : ""}`);
+        if (result.failed) parts.push(`${result.failed} con error`);
+        if (result.offline) parts.push("el servidor no responde, se reintentará automáticamente");
+        if (!parts.length) parts.push("No hay asistencias pendientes");
+        setSyncMessage({ type: result.failed || result.offline ? "error" : "success", text: parts.join(" · ") });
+      }
+      if (sent) {
+        const { selectedEvent: eventId, jornada: j, attendanceCacheKey: key } = selectionRef.current;
+        if (eventId && result.createdSessions.length) {
+          // New day rows of the selected jornada: the attendance effect reloads with them
+          const data = await api.listEventSessions(eventId);
+          writeCache(`sessions.${eventId}`, data);
+          setSessions(data);
+        } else if (j) {
+          await loadAttendance(j.sessions.map((x) => x.id), key);
+        }
+      }
+    } catch (err) {
+      if (err?.offline) setUnreachable(true);
+      else setSyncMessage({ type: "error", text: err.message || "No se pudo sincronizar" });
+    } finally {
+      setSyncing(false);
+    }
+  }, [loadAttendance]);
+
+  // Upload on load, when the connection returns, and every 30 s while something is pending
+  const pendingCount = queue.filter((i) => !i.error).length;
+  useEffect(() => { if (online) runSync(); }, [online, runSync]);
+  useEffect(() => {
+    if (!online || (!pendingCount && !unreachable)) return;
+    const id = setInterval(async () => {
+      if (pendingCount) return runSync();
+      try { await api.listEvents(); setUnreachable(false); } catch { /* still unreachable */ }
+    }, 30_000);
+    return () => clearInterval(id);
+  }, [online, pendingCount, unreachable, runSync]);
+
+  /**
+   * Marks one pastor for today in the selected jornada. Online it goes straight to the
+   * server; without connection (or if the server doesn't answer) it's queued on this device.
+   */
+  const markCheckin = async (pastor, method) => {
+    const checkedInAt = new Date().toISOString();
+    if (!offline) {
+      try {
+        const sessionId = await ensureTodaySession();
+        await api.checkinAttendance({ event_session_id: sessionId, pastor_id: pastor.id, checkin_method: method });
+        return { queued: false, sessionId };
+      } catch (err) {
+        if (!err?.offline) throw err;
+        setUnreachable(true);
+      }
+    }
+    try {
+      enqueueCheckin({
+        event, jornada, day: localDateKey(checkedInAt), sessionId: sessionForDay(jornada, localDateKey(checkedInAt))?.id,
+        pastor, method, checkedInAt,
+      });
+    } catch {
+      throw new Error("Sin conexión y no se pudo guardar en este dispositivo (almacenamiento lleno o bloqueado).");
+    }
+    return { queued: true };
   };
 
   const normalizedPastores = useMemo(() =>
@@ -183,19 +313,40 @@ export default function Asistencia() {
     );
   }, [filterName, filterChurch, normalizedPastores]);
 
-  // Duplicates are per day: the same pastor can attend Jornada AM every day
-  const alreadyCheckedIn = useMemo(() =>
-    new Set(asistencia.filter((a) => todaySession && a.event_session_id === todaySession.id).map((a) => a.pastors?.id).filter(Boolean)),
-    [asistencia, todaySession]
+  // Check-ins of this jornada still waiting on this device, shown as rows of the table
+  const queuedRows = useMemo(() =>
+    queue
+      .filter((i) => i.event_id === selectedEvent && i.jornada_label === jornada?.label)
+      .map((i) => ({
+        id: i.client_id,
+        pastor_id: i.pastor_id,
+        day: i.day,
+        checked_in_at: i.checked_in_at,
+        checkin_method: i.checkin_method,
+        pastors: { id: i.pastor_id, full_name: i.pastor_name, churches: { name: i.church_name } },
+        queued: true,
+        error: i.error,
+      })),
+    [queue, selectedEvent, jornada]
   );
+  const rows = useMemo(() =>
+    [...queuedRows, ...asistencia].sort((a, b) => b.checked_in_at.localeCompare(a.checked_in_at)),
+    [queuedRows, asistencia]
+  );
+
+  // Duplicates are per day: the same pastor can attend Jornada AM every day
+  const alreadyCheckedIn = useMemo(() => new Set([
+    ...asistencia.filter((a) => todaySession && a.event_session_id === todaySession.id).map((a) => a.pastors?.id),
+    ...queuedRows.filter((r) => r.day === today).map((r) => r.pastor_id),
+  ].filter(Boolean)), [asistencia, todaySession, queuedRows, today]);
 
   // Table: filtered by the date the attendance was marked
   const daysWithRecords = useMemo(() =>
-    [...new Set(asistencia.map((a) => localDateKey(a.checked_in_at)))].sort().reverse(),
-    [asistencia]
+    [...new Set(rows.map((a) => localDateKey(a.checked_in_at)))].sort().reverse(),
+    [rows]
   );
-  const visibleAsistencia = viewDay === ALL_DAYS ? asistencia : asistencia.filter((a) => localDateKey(a.checked_in_at) === viewDay);
-  const todayCount = asistencia.filter((a) => localDateKey(a.checked_in_at) === today).length;
+  const visibleAsistencia = viewDay === ALL_DAYS ? rows : rows.filter((a) => localDateKey(a.checked_in_at) === viewDay);
+  const todayCount = rows.filter((a) => localDateKey(a.checked_in_at) === today).length;
 
   const showScanResult = (type, message) => {
     setScanResult({ type, message });
@@ -227,20 +378,19 @@ export default function Asistencia() {
     }
 
     try {
-      const sessionId = await ensureTodaySession();
-      await api.checkinAttendance({
-        event_session_id: sessionId,
-        pastor_id: pastor.id,
-        checkin_method: "barcode",
-      });
-      await reloadAttendance(sessionId);
-      showScanResult("success", `✓ Asistencia registrada: ${pastor.nombre} — ${pastor.iglesia || "sin iglesia"}`);
+      const { queued, sessionId } = await markCheckin(pastor, "barcode");
+      if (queued) {
+        showScanResult("queued", `✓ Guardada sin conexión: ${pastor.nombre} — ${pastor.iglesia || "sin iglesia"}. Se subirá al volver la conexión.`);
+      } else {
+        await reloadAttendance(sessionId);
+        showScanResult("success", `✓ Asistencia registrada: ${pastor.nombre} — ${pastor.iglesia || "sin iglesia"}`);
+      }
     } catch (err) {
       showScanResult("error", err.message || "Error al registrar asistencia.");
     }
     setScanInput("");
     scanInputRef.current?.focus();
-  }, [jornada, normalizedPastores, alreadyCheckedIn, ensureTodaySession]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [jornada, normalizedPastores, alreadyCheckedIn, ensureTodaySession, offline, event]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Global keyboard capture for physical scanners
   useBarcodeScanner({ enabled: scannerActive, onScan: processScan, ignoreRef: scanInputRef });
@@ -256,19 +406,23 @@ export default function Asistencia() {
 
   const handleSaveSelection = async () => {
     if (!jornada || selectedPastorIds.length === 0) return;
-    try {
-      const sessionId = await ensureTodaySession();
-      await Promise.all(
-        selectedPastorIds.map((pastorId) =>
-          api.checkinAttendance({ event_session_id: sessionId, pastor_id: pastorId, checkin_method: "manual" })
-        )
-      );
-      await reloadAttendance(sessionId);
-      setIsSelecting(false);
-      setSelectedPastorIds([]);
-      setViewDay(today);
-      setError("");
-    } catch (err) { setError(err.message || "No se pudo registrar asistencia"); }
+    const byId = new Map(normalizedPastores.map((p) => [p.id, p]));
+    const results = await Promise.allSettled(selectedPastorIds.map((id) => markCheckin(byId.get(id) ?? { id }, "manual")));
+    const failed = selectedPastorIds.filter((_, i) => results[i].status === "rejected");
+    const queuedCount = results.filter((r) => r.value?.queued).length;
+    const sessionId = results.find((r) => r.value?.sessionId)?.value.sessionId;
+    if (sessionId) await reloadAttendance(sessionId);
+    if (failed.length) {
+      // Keep only the ones that failed selected, so the user can retry them
+      setSelectedPastorIds(failed);
+      setError(results.find((r) => r.status === "rejected").reason?.message || "No se pudo registrar asistencia");
+      return;
+    }
+    setIsSelecting(false);
+    setSelectedPastorIds([]);
+    setViewDay(today);
+    setError("");
+    if (queuedCount) setSyncMessage({ type: "queued", text: `${queuedCount} asistencia${queuedCount !== 1 ? "s" : ""} guardada${queuedCount !== 1 ? "s" : ""} sin conexión en este dispositivo.` });
   };
 
   const noJornadas = Boolean(selectedEvent) && jornadas.length === 0;
@@ -281,6 +435,18 @@ export default function Asistencia() {
       </div>
 
       {error && <div className="alert-error">{error}</div>}
+
+      <OfflineAttendancePanel
+        queue={queue}
+        offline={offline}
+        online={online}
+        usingCache={usingCache}
+        syncing={syncing}
+        message={syncMessage}
+        canEdit={canEdit}
+        onSync={() => runSync({ manual: true })}
+        onMessage={setSyncMessage}
+      />
 
       {/* Selectors */}
       <div className="rounded-2xl border border-brand-100 bg-brand-50/60 px-4 py-4">
@@ -467,16 +633,20 @@ export default function Asistencia() {
           </thead>
           <tbody>
             {visibleAsistencia.map((a) => (
-              <tr key={a.id}>
+              <tr key={a.id} className={a.queued ? "bg-amber-50/40" : ""}>
                 <td className="font-medium text-slate-900">{a.pastors?.full_name ?? "—"}</td>
-                <td className="text-slate-500">{a.pastors?.churches?.name ?? "—"}</td>
+                <td className="text-slate-500">{a.pastors?.churches?.name || "—"}</td>
                 <td>
                   <span className={a.checkin_method === "barcode" ? "badge-info" : "badge-muted"}>
                     {a.checkin_method === "barcode" ? "Escáner" : a.checkin_method === "qr" ? "QR" : "Manual"}
                   </span>
                 </td>
                 <td className="text-slate-500 tabular-nums whitespace-nowrap">{formatCheckin(a.checked_in_at)}</td>
-                <td><span className="badge-success">Presente</span></td>
+                <td>
+                  {!a.queued && <span className="badge-success">Presente</span>}
+                  {a.queued && !a.error && <span className="badge-warning" title="Guardada en este dispositivo; se subirá al volver la conexión">Pendiente de subir</span>}
+                  {a.queued && a.error && <span className="badge-danger" title={a.error}>No se pudo subir</span>}
+                </td>
               </tr>
             ))}
             {visibleAsistencia.length === 0 && (

@@ -8,10 +8,20 @@ async function apiFetch(path, options = {}) {
   if (options.body) headers["Content-Type"] = "application/json";
   if (session?.access_token) headers["Authorization"] = `Bearer ${session.access_token}`;
 
-  const response = await fetch(`${API_BASE_URL}${path}`, {
-    ...options,
-    headers
-  });
+  let response;
+  try {
+    response = await fetch(`${API_BASE_URL}${path}`, {
+      ...options,
+      headers,
+      ...(options.timeoutMs ? { signal: AbortSignal.timeout(options.timeoutMs) } : {})
+    });
+  } catch (err) {
+    // No connection (or it timed out): callers that work offline check `err.offline`
+    const offlineError = new Error("Sin conexión con el servidor");
+    offlineError.offline = true;
+    offlineError.cause = err;
+    throw offlineError;
+  }
 
   if (!response.ok) {
     const text = await response.text();
@@ -20,7 +30,9 @@ async function apiFetch(path, options = {}) {
       const body = JSON.parse(text);
       message = body.message || body.error || message;
     } catch { /* response wasn't JSON — keep raw text */ }
-    throw new Error(message);
+    const error = new Error(message);
+    error.status = response.status;
+    throw error;
   }
 
   return response.status === 204 ? null : response.json();
@@ -90,8 +102,9 @@ export const api = {
   deleteEventSession: (eventId, sessionId) =>
     apiFetch(`/events/${eventId}/sessions/${sessionId}`, { method: "DELETE" }),
 
+  // Short timeout: a hanging connection (Wi-Fi without internet) falls back to the offline queue
   checkinAttendance: (payload) =>
-    apiFetch("/attendance/checkin", { method: "POST", body: JSON.stringify(payload) }),
+    apiFetch("/attendance/checkin", { method: "POST", body: JSON.stringify(payload), timeoutMs: 10000 }),
   listAttendanceBySession: (eventSessionId) =>
     apiFetch(`/attendance?event_session_id=${eventSessionId}`),
   // All days of a jornada at once (one session row per day)
