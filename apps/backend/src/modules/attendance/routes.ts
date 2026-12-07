@@ -4,8 +4,13 @@ import { z } from "zod";
 const markAttendanceSchema = z.object({
   event_session_id: z.string().min(1),
   pastor_id: z.string().min(1),
-  checkin_method: z.enum(["manual", "qr", "barcode"]).default("manual")
+  checkin_method: z.enum(["manual", "qr", "barcode"]).default("manual"),
+  // Set by check-ins marked offline and uploaded later: keeps the time the pastor actually arrived
+  checked_in_at: z.string().datetime({ offset: true }).optional()
 });
+
+// Clock skew allowed between the device that marked attendance and the server
+const MAX_FUTURE_MS = 10 * 60 * 1000;
 
 export const attendanceRoutes: FastifyPluginAsync = async (app) => {
   app.get("/", async (request, reply) => {
@@ -51,6 +56,9 @@ export const attendanceRoutes: FastifyPluginAsync = async (app) => {
 
   app.post("/checkin", async (request, reply) => {
     const payload = markAttendanceSchema.parse(request.body);
+    if (payload.checked_in_at && new Date(payload.checked_in_at).getTime() > Date.now() + MAX_FUTURE_MS) {
+      return reply.badRequest("La fecha de asistencia no puede estar en el futuro");
+    }
 
     const [
       { data: pastor, error: pastorError },
@@ -82,7 +90,8 @@ export const attendanceRoutes: FastifyPluginAsync = async (app) => {
       .single();
 
     // 23505 = unique (event_session_id, pastor_id): each session row is one jornada on one day
-    if (error?.code === "23505") return reply.badRequest("Este pastor ya tiene asistencia registrada hoy en esta jornada");
+    // 409 lets offline sync tell "already uploaded" apart from real errors
+    if (error?.code === "23505") return reply.conflict("Este pastor ya tiene asistencia registrada hoy en esta jornada");
     if (error) return reply.badRequest(error.message);
     return reply.code(201).send(data);
   });
