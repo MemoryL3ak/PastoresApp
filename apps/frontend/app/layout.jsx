@@ -2,6 +2,7 @@ import "./globals.css";
 import "../src/styles.css";
 import { Inter } from "next/font/google";
 import { AuthProvider } from "@/context/AuthContext";
+import ServiceWorkerRegister from "@/components/ServiceWorkerRegister";
 
 const inter = Inter({
   subsets: ["latin"],
@@ -23,6 +24,7 @@ export default function RootLayout({ children }) {
     <html lang="es" className={`h-full ${inter.variable}`}>
       <body className="h-full font-sans">
         <AuthProvider>{children}</AuthProvider>
+        <ServiceWorkerRegister />
       </body>
     </html>
   );
